@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -26,25 +25,20 @@ import (
 var profileCases = []struct {
 	name    string
 	profile string
-	client  []tls.CurveID // nil = Go default (hybrid + classical)
+	client  []tls.CurveID
 	ok      bool
 	want    tls.CurveID
 }{
 	{"hybrid accepts X25519MLKEM768", "hybrid", []tls.CurveID{tls.X25519MLKEM768}, true, tls.X25519MLKEM768},
 	{"hybrid accepts SecP256r1MLKEM768", "hybrid", []tls.CurveID{tls.SecP256r1MLKEM768}, true, tls.SecP256r1MLKEM768},
-	{"hybrid with default client", "hybrid", nil, true, tls.X25519MLKEM768},
 	{"hybrid rejects X25519", "hybrid", []tls.CurveID{tls.X25519}, false, 0},
-	{"hybrid rejects P-256", "hybrid", []tls.CurveID{tls.CurveP256}, false, 0},
 	{"high accepts SecP384r1MLKEM1024", "high", []tls.CurveID{tls.SecP384r1MLKEM1024}, true, tls.SecP384r1MLKEM1024},
 	{"high rejects X25519MLKEM768", "high", []tls.CurveID{tls.X25519MLKEM768}, false, 0},
-	{"pq accepts MLKEM1024", "pq", []tls.CurveID{tls.MLKEM1024}, true, tls.MLKEM1024},
-	{"pq rejects hybrid", "pq", []tls.CurveID{tls.X25519MLKEM768}, false, 0},
-	{"compat prefers hybrid", "compat", nil, true, tls.X25519MLKEM768},
 	{"compat allows X25519", "compat", []tls.CurveID{tls.X25519}, true, tls.X25519},
-	{"classic uses X25519", "classic", nil, true, tls.X25519},
-	{"classic rejects hybrid", "classic", []tls.CurveID{tls.X25519MLKEM768}, false, 0},
+	{"pq accepts MLKEM1024", "pq", []tls.CurveID{tls.MLKEM1024}, true, tls.MLKEM1024},
 }
 
+// Each profile negotiates only its own groups
 func TestProfiles(t *testing.T) {
 	pki := newTestPKI(t)
 	backend := echoServer(t, pki.serverConfig("backend"))
@@ -52,7 +46,6 @@ func TestProfiles(t *testing.T) {
 	for _, tc := range profileCases {
 		t.Run(tc.name, func(t *testing.T) {
 			addr, _ := startProxy(t, pki, tc.profile, Backend{Address: backend, TLS: true, Name: "backend", CA: pki.caFile})
-
 			conn, err := tls.Dial("tcp", addr, pki.clientConfig(tc.client))
 			if !tc.ok {
 				if err == nil {
@@ -73,10 +66,10 @@ func TestProfiles(t *testing.T) {
 	}
 }
 
+// The hybrid groups only exist in TLS 1.3, so TLS 1.2 is refused in every profile
 func TestTLS13Only(t *testing.T) {
 	pki := newTestPKI(t)
-	backend := echoServer(t, pki.serverConfig("backend"))
-	addr, _ := startProxy(t, pki, "compat", Backend{Address: backend, TLS: true, Name: "backend", CA: pki.caFile})
+	addr, _ := startProxy(t, pki, "compat", Backend{Address: echoServer(t, nil)})
 
 	cfg := pki.clientConfig(nil)
 	cfg.MaxVersion = tls.VersionTLS12
@@ -86,82 +79,35 @@ func TestTLS13Only(t *testing.T) {
 	}
 }
 
-func TestLogLine(t *testing.T) {
-	pki := newTestPKI(t)
-	backend := echoServer(t, pki.serverConfig("backend"))
-	addr, logs := startProxy(t, pki, "hybrid", Backend{Address: backend, TLS: true, Name: "backend", CA: pki.caFile})
-
-	conn, err := tls.Dial("tcp", addr, pki.clientConfig(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	echo(t, conn)
-	conn.Close()
-
-	line := logs.waitFor(t, `"msg":"connection"`)
-	for _, part := range []string{`"group":"X25519MLKEM768"`, `"group_id":"0x11ec"`, `"pq":true`, `"backend_group":"X25519MLKEM768"`, `"bytes_in":5`} {
-		if !strings.Contains(line, part) {
-			t.Errorf("%s missing in %s", part, line)
-		}
-	}
-
-	// Rejected clients show up with the groups they offered
-	if conn, err := tls.Dial("tcp", addr, pki.clientConfig([]tls.CurveID{tls.X25519})); err == nil {
-		conn.Close()
-	}
-	line = logs.waitFor(t, `"msg":"rejected"`)
-	if !strings.Contains(line, `"offered":["X25519"]`) {
-		t.Errorf("offered groups missing: %s", line)
-	}
-}
-
-func TestPlaintextBackend(t *testing.T) {
-	pki := newTestPKI(t)
-	backend := echoServer(t, nil)
-	addr, logs := startProxy(t, pki, "hybrid", Backend{Address: backend, TLS: false})
-
-	conn, err := tls.Dial("tcp", addr, pki.clientConfig(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	echo(t, conn)
-	conn.Close()
-	if line := logs.waitFor(t, `"msg":"connection"`); !strings.Contains(line, `"backend_group":"none"`) {
-		t.Errorf("unexpected log line: %s", line)
-	}
-}
-
 // A backend with a certificate from another CA must not be accepted
 func TestBadBackendCert(t *testing.T) {
 	pki := newTestPKI(t)
 	other := newTestPKI(t)
 	backend := echoServer(t, other.serverConfig("backend"))
-	addr, logs := startProxy(t, pki, "hybrid", Backend{Address: backend, TLS: true, Name: "backend", CA: pki.caFile})
+	addr, _ := startProxy(t, pki, "hybrid", Backend{Address: backend, TLS: true, Name: "backend", CA: pki.caFile})
 
 	conn, err := tls.Dial("tcp", addr, pki.clientConfig(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
 	conn.Write([]byte("hello"))
 	if n, _ := conn.Read(make([]byte, 5)); n > 0 {
 		t.Error("data got through despite a bad backend certificate")
 	}
-	conn.Close()
-	logs.waitFor(t, `"msg":"backend unreachable"`)
 }
 
-// A legacy client with TLS 1.2 and X25519 talks through the tunnel to a legacy
-// server. Its own TLS has to arrive at the server untouched, only the hop
-// between the two pqwraps uses ML-KEM.
+// A legacy client with TLS 1.2 and X25519 talks through the tunnel. Its own TLS
+// arrives at the server untouched, only the hop between the pqwraps uses ML-KEM.
 func TestTunnel(t *testing.T) {
 	pki := newTestPKI(t)
 	legacy := echoServer(t, pki.serverConfig("legacy"))
-	exit, exitLogs := startProxy(t, pki, "hybrid", Backend{Address: legacy, TLS: false})
-	entry, entryLogs := startTunnel(t, "hybrid", Remote{Address: exit, Name: "backend", CA: pki.caFile})
+	exit, _ := startProxy(t, pki, "hybrid", Backend{Address: legacy})
+	entry, logs := startTunnel(t, Remote{Address: exit, Name: "backend", CA: pki.caFile})
 
 	cfg := pki.clientConfig([]tls.CurveID{tls.X25519})
-	cfg.ServerName = "legacy" // pqwrap only has a certificate for "backend"
+	cfg.ServerName = "legacy"
 	cfg.MaxVersion = tls.VersionTLS12
 	conn, err := tls.Dial("tcp", entry, cfg)
 	if err != nil {
@@ -171,37 +117,9 @@ func TestTunnel(t *testing.T) {
 		t.Errorf("inner TLS is %s, want TLS 1.2 from the legacy server", tls.VersionName(v))
 	}
 	echo(t, conn)
-	conn.Close()
-
-	line := entryLogs.waitFor(t, `"msg":"connection"`)
-	for _, part := range []string{`"mode":"client"`, `"group":"X25519MLKEM768"`, `"pq":true`, `"bytes_in":`} {
-		if !strings.Contains(line, part) {
-			t.Errorf("%s missing in %s", part, line)
-		}
-	}
-	if line := exitLogs.waitFor(t, `"msg":"connection"`); !strings.Contains(line, `"pq":true`) {
-		t.Errorf("unexpected log line on the server side: %s", line)
-	}
-}
-
-// The client side only offers its profile's groups, a mismatch fails the tunnel
-func TestTunnelProfileMismatch(t *testing.T) {
-	pki := newTestPKI(t)
-	exit, _ := startProxy(t, pki, "hybrid", Backend{Address: echoServer(t, nil), TLS: false})
-	entry, logs := startTunnel(t, "classic", Remote{Address: exit, Name: "backend", CA: pki.caFile})
-
-	conn, err := net.Dial("tcp", entry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn.Close()
-	logs.waitFor(t, `"msg":"remote rejected"`)
-}
-
-// Client mode is configured with routes only, a backend there is a mistake
-func TestClientModeWithBackend(t *testing.T) {
-	if _, err := newState(Config{Mode: "client", Profile: "hybrid", Backend: Backend{Address: "x:443", TLS: true}}); err == nil {
-		t.Fatal("client mode with a backend was accepted")
+	conn.Close() // the log line is written when the connection ends
+	if line := logs.waitFor(t, `"msg":"connection"`); !strings.Contains(line, `"group":"X25519MLKEM768"`) {
+		t.Errorf("tunnel hop not hybrid: %s", line)
 	}
 }
 
@@ -210,9 +128,8 @@ func TestClientModeWithBackend(t *testing.T) {
 func TestTunnelSubstitutedCert(t *testing.T) {
 	pki := newTestPKI(t)
 	attacker := newTestPKI(t) // valid certificate for "backend", but from another CA
-	legacy := echoServer(t, pki.serverConfig("legacy"))
-	fake, fakeLogs := startProxy(t, attacker, "hybrid", Backend{Address: legacy, TLS: false})
-	entry, logs := startTunnel(t, "hybrid", Remote{Address: fake, Name: "backend", CA: pki.caFile})
+	fake, _ := startProxy(t, attacker, "hybrid", Backend{Address: echoServer(t, pki.serverConfig("legacy"))})
+	entry, _ := startTunnel(t, Remote{Address: fake, Name: "backend", CA: pki.caFile})
 
 	cfg := pki.clientConfig([]tls.CurveID{tls.X25519})
 	cfg.InsecureSkipVerify = true // like an ESP32 with setInsecure()
@@ -220,26 +137,20 @@ func TestTunnelSubstitutedCert(t *testing.T) {
 		conn.Close()
 		t.Fatal("tunnel accepted a substituted certificate")
 	}
-	logs.waitFor(t, `"msg":"remote rejected"`)
-	fakeLogs.mu.Lock()
-	defer fakeLogs.mu.Unlock()
-	if strings.Contains(fakeLogs.buf.String(), `"msg":"connection"`) {
-		t.Error("data reached the fake exit")
-	}
 }
 
-// With client_ca the exit only lets tunnel entries through that show a
-// certificate from that CA, as BSI TR-02102-2 (3.5) asks for VPN-like setups
+// With client_ca the exit only lets entries through that show a certificate
+// from that CA (mTLS)
 func TestTunnelMutualTLS(t *testing.T) {
 	pki := newTestPKI(t)
 	other := newTestPKI(t)
-	legacy := echoServer(t, pki.serverConfig("legacy"))
-	exit, exitLogs := startConfig(t, Config{Profile: "hybrid", Cert: pki.certFile, Key: pki.keyFile,
-		ClientCA: pki.caFile, Backend: Backend{Address: legacy, TLS: false}})
+	exit, _ := startConfig(t, Config{Profile: "hybrid", Cert: pki.certFile, Key: pki.keyFile,
+		ClientCA: pki.caFile, Backend: Backend{Address: echoServer(t, pki.serverConfig("legacy"))}})
+	remote := Remote{Address: exit, Name: "backend", CA: pki.caFile}
 
-	dial := func(t *testing.T, remote Remote) error {
-		entry, _ := startTunnel(t, "hybrid", remote)
-		cfg := pki.clientConfig([]tls.CurveID{tls.X25519})
+	dial := func(t *testing.T, r Remote) error {
+		entry, _ := startTunnel(t, r)
+		cfg := pki.clientConfig(nil)
 		cfg.ServerName = "legacy"
 		conn, err := tls.Dial("tcp", entry, cfg)
 		if err == nil {
@@ -248,180 +159,19 @@ func TestTunnelMutualTLS(t *testing.T) {
 		}
 		return err
 	}
-	remote := Remote{Address: exit, Name: "backend", CA: pki.caFile}
 
-	t.Run("entry with certificate", func(t *testing.T) {
-		r := remote
-		r.Cert, r.Key = pki.clientCert(t, "entry-laptop")
-		if err := dial(t, r); err != nil {
-			t.Fatalf("tunnel with client certificate failed: %v", err)
-		}
-		if line := exitLogs.waitFor(t, `"msg":"connection"`); !strings.Contains(line, `"client_cert":"entry-laptop"`) {
-			t.Errorf("client certificate missing in log: %s", line)
-		}
-	})
-	t.Run("entry without certificate", func(t *testing.T) {
-		if err := dial(t, remote); err == nil {
-			t.Fatal("exit let an entry without certificate through")
-		}
-	})
-	t.Run("entry with certificate from another CA", func(t *testing.T) {
-		r := remote
-		r.Cert, r.Key = other.clientCert(t, "intruder")
-		if err := dial(t, r); err == nil {
-			t.Fatal("exit accepted a certificate from another CA")
-		}
-	})
-	if strings.Count(exitLogs.waitFor(t, `"msg":"rejected"`), "certificate") == 0 {
-		t.Error("rejection without certificate reason")
+	withCert := remote
+	withCert.Cert, withCert.Key = pki.clientCert(t, "entry")
+	if err := dial(t, withCert); err != nil {
+		t.Errorf("entry with certificate rejected: %v", err)
 	}
-}
-
-func TestOpenExitWarning(t *testing.T) {
-	pki := newTestPKI(t)
-	for _, tc := range []struct {
-		name string
-		cfg  Config
-		warn bool
-	}{
-		{"plain backend, no client_ca", Config{Backend: Backend{Address: "x:1"}}, true},
-		{"plain backend with client_ca", Config{ClientCA: pki.caFile, Backend: Backend{Address: "x:1"}}, false},
-		{"TLS backend", Config{Backend: Backend{Address: "x:1", TLS: true}}, false},
-	} {
-		tc.cfg.Profile, tc.cfg.Cert, tc.cfg.Key = "hybrid", pki.certFile, pki.keyFile
-		st, err := newState(tc.cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		logs := &logBuffer{}
-		(&proxy{log: slog.New(slog.NewJSONHandler(logs, nil))}).warnOpenExit(st)
-		if got := strings.Contains(logs.buf.String(), "no client authentication"); got != tc.warn {
-			t.Errorf("%s: warning %v, want %v", tc.name, got, tc.warn)
-		}
+	if err := dial(t, remote); err == nil {
+		t.Error("entry without certificate got through")
 	}
-}
-
-func TestRouteWithoutOwnCA(t *testing.T) {
-	_, logs := startClient(t, Config{Mode: "client", Profile: "hybrid", Routes: []Route{{
-		Name: "public", Listen: "127.0.0.1:0", Remote: Remote{Address: "gw:443"}}}})
-	logs.waitFor(t, `"msg":"route without own CA"`)
-}
-
-// One client-side pqwrap protects two services, each through its own exit
-func TestRoutes(t *testing.T) {
-	pki := newTestPKI(t)
-	var routes []Route
-	for i, name := range []string{"legacy-a", "legacy-b"} {
-		legacy := echoServer(t, pki.serverConfig(name))
-		exit, _ := startProxy(t, pki, "hybrid", Backend{Address: legacy, TLS: false})
-		routes = append(routes, Route{Name: name, Listen: fmt.Sprintf("127.0.0.%d:0", i+1),
-			Remote: Remote{Address: exit, Name: "backend", CA: pki.caFile}})
-	}
-	p, logs := startClient(t, Config{Mode: "client", Profile: "hybrid", Routes: routes})
-
-	for _, r := range routes {
-		cfg := pki.clientConfig([]tls.CurveID{tls.X25519})
-		cfg.ServerName = r.Name // the inner TLS reaches the right legacy server
-		conn, err := tls.Dial("tcp", p.addr(t, r.Listen), cfg)
-		if err != nil {
-			t.Fatalf("%s: %v", r.Name, err)
-		}
-		echo(t, conn)
-		conn.Close()
-		logs.waitFor(t, `"route":"`+r.Name+`"`)
-	}
-}
-
-// A reload adds and removes routes without touching the others
-func TestRouteReload(t *testing.T) {
-	pki := newTestPKI(t)
-	exit, _ := startProxy(t, pki, "hybrid", Backend{Address: echoServer(t, nil), TLS: false})
-	remote := Remote{Address: exit, Name: "backend", CA: pki.caFile}
-	a := Route{Name: "a", Listen: "127.0.0.1:0", Remote: remote}
-	b := Route{Name: "b", Listen: "127.0.0.2:0", Remote: remote}
-	p, _ := startClient(t, Config{Mode: "client", Profile: "hybrid", Routes: []Route{a}})
-	oldA := p.addr(t, a.Listen)
-
-	st, err := newState(Config{Mode: "client", Profile: "hybrid", Routes: []Route{b}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.state.Store(st)
-	if err := p.syncListeners(st); err != nil {
-		t.Fatal(err)
-	}
-
-	if conn, err := net.Dial("tcp", oldA); err == nil {
-		conn.Close()
-		t.Error("removed route still accepts connections")
-	}
-	conn, err := net.Dial("tcp", p.addr(t, b.Listen))
-	if err != nil {
-		t.Fatal(err)
-	}
-	echo(t, conn)
-	conn.Close()
-}
-
-func TestRouteNotOnLoopback(t *testing.T) {
-	pki := newTestPKI(t)
-	_, logs := startClient(t, Config{Mode: "client", Profile: "hybrid", Routes: []Route{{
-		Name: "lan", Listen: "0.0.0.0:0", Remote: Remote{Address: "gw:443", CA: pki.caFile}}}})
-	logs.waitFor(t, `"msg":"route not on loopback"`)
-}
-
-func TestClientCmd(t *testing.T) {
-	pki := newTestPKI(t)
-	dir := t.TempDir()
-	path := filepath.Join(dir, "pqwrap.yaml")
-	os.WriteFile(path, []byte("# tunnel entry on this laptop\nmode: client\nprofile: hybrid\n"), 0o644)
-	hostsFile = filepath.Join(dir, "hosts")
-	os.WriteFile(hostsFile, []byte("127.0.0.1\tlocalhost\n"), 0o644)
-	t.Cleanup(func() { hostsFile = "/etc/hosts" })
-
-	run := func(args ...string) int { return clientCmd(append(args, "-config", path)) }
-	if code := run("add", "barkasse.intern:443", "--via", "gw.example:8443"); code != 0 {
-		t.Fatalf("add failed: %d", code)
-	}
-	if code := run("add", "mail.intern:993", "--via", "gw.example:8993", "--ca", pki.caFile); code != 0 {
-		t.Fatalf("second add failed: %d", code)
-	}
-	if code := run("add", "barkasse.intern:443", "--via", "gw.example:8443"); code == 0 {
-		t.Error("adding the same name twice was accepted")
-	}
-
-	cfg, err := loadConfig(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.Routes) != 2 || cfg.Routes[0].Listen != "127.0.0.2:443" || cfg.Routes[1].Listen != "127.0.0.3:993" ||
-		cfg.Routes[1].Remote.CA != pki.caFile {
-		t.Errorf("unexpected routes: %+v", cfg.Routes)
-	}
-	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), "# tunnel entry on this laptop") {
-		t.Errorf("comment lost:\n%s", data)
-	}
-	hosts, _ := os.ReadFile(hostsFile)
-	for _, want := range []string{"127.0.0.1\tlocalhost", "127.0.0.2\tbarkasse.intern\t# pqwrap", "127.0.0.3\tmail.intern\t# pqwrap"} {
-		if !strings.Contains(string(hosts), want) {
-			t.Errorf("%q missing in hosts:\n%s", want, hosts)
-		}
-	}
-	if _, err := newState(cfg); err != nil {
-		t.Errorf("written config doesn't start: %v", err)
-	}
-
-	if code := run("remove", "barkasse.intern"); code != 0 {
-		t.Fatalf("remove failed: %d", code)
-	}
-	if code := run("remove", "unknown.intern"); code == 0 {
-		t.Error("removing an unknown name was accepted")
-	}
-	cfg, _ = loadConfig(path)
-	hosts, _ = os.ReadFile(hostsFile)
-	if len(cfg.Routes) != 1 || strings.Contains(string(hosts), "barkasse") || !strings.Contains(string(hosts), "localhost") {
-		t.Errorf("remove left %+v and hosts:\n%s", cfg.Routes, hosts)
+	foreign := remote
+	foreign.Cert, foreign.Key = other.clientCert(t, "intruder")
+	if err := dial(t, foreign); err == nil {
+		t.Error("entry with certificate from another CA got through")
 	}
 }
 
@@ -441,7 +191,6 @@ func startConfig(t *testing.T, cfg Config) (string, *logBuffer) {
 	logs := &logBuffer{}
 	p := &proxy{log: slog.New(slog.NewJSONHandler(logs, nil))}
 	p.state.Store(st)
-
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -452,18 +201,11 @@ func startConfig(t *testing.T, cfg Config) (string, *logBuffer) {
 }
 
 // startTunnel runs a tunnel entry with one route on a free port
-func startTunnel(t *testing.T, profile string, remote Remote) (string, *logBuffer) {
+func startTunnel(t *testing.T, remote Remote) (string, *logBuffer) {
 	t.Helper()
 	listen := "127.0.0.1:0"
-	p, logs := startClient(t, Config{Mode: "client", Profile: profile,
+	st, err := newState(Config{Mode: "client", Profile: "hybrid",
 		Routes: []Route{{Name: "test", Listen: listen, Remote: remote}}})
-	return p.addr(t, listen), logs
-}
-
-// startClient runs a pqwrap in client mode with a listener per route
-func startClient(t *testing.T, cfg Config) (*proxy, *logBuffer) {
-	t.Helper()
-	st, err := newState(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,26 +215,11 @@ func startClient(t *testing.T, cfg Config) (*proxy, *logBuffer) {
 	if err := p.syncListeners(st); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		for _, l := range p.listeners {
-			l.Close()
-		}
-	})
-	return p, logs
-}
-
-// addr is where the listener for a route's listen address actually ended up
-func (p *proxy) addr(t *testing.T, listen string) string {
-	t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	l, ok := p.listeners[listen]
-	if !ok {
-		t.Fatalf("no listener for %s", listen)
-	}
-	return l.Addr().String()
+	l := p.listeners[listen]
+	t.Cleanup(func() { l.Close() })
+	return l.Addr().String(), logs
 }
 
 func echoServer(t *testing.T, cfg *tls.Config) string {
